@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
@@ -77,11 +77,26 @@ ALLOWED_TELEGRAM_IDS = _parse_allowed_ids(os.getenv("ALLOWED_TELEGRAM_IDS", ""))
 
 # Lưu hội thoại trong RAM theo chat_id. Restart bot sẽ mất lịch sử.
 chat_histories: dict[int, list[dict[str, str]]] = defaultdict(list)
-chat_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+chat_locks: dict[int, asyncio.Lock] = {}
 
 # Lưu RSS/YouTube feeds trong file JSON để restart bot không mất danh sách feed.
 feeds_data: dict[str, Any] = {"version": 1, "chats": {}}
-feeds_lock = asyncio.Lock()
+feeds_lock: Optional[asyncio.Lock] = None
+
+
+async def get_feeds_lock() -> asyncio.Lock:
+    global feeds_lock
+    if feeds_lock is None:
+        feeds_lock = asyncio.Lock()
+    return feeds_lock
+
+
+async def get_chat_lock(chat_id: int) -> asyncio.Lock:
+    lock = chat_locks.get(chat_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        chat_locks[chat_id] = lock
+    return lock
 
 
 def build_headers() -> dict[str, str]:
@@ -703,7 +718,8 @@ async def add_feed_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await waiting_message.edit_text(f"Không thêm được feed: {exc}")
         return
 
-    async with feeds_lock:
+    lock = await get_feeds_lock()
+    async with lock:
         chat_feeds = get_chat_feeds_unlocked(chat.id)
         existing = next((feed for feed in chat_feeds if feed.get("url") == subscription["url"]), None)
         if existing:
@@ -743,7 +759,8 @@ async def feeds_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not message or not chat:
         return
 
-    async with feeds_lock:
+    lock = await get_feeds_lock()
+    async with lock:
         feeds = [dict(feed) for feed in get_chat_feeds_unlocked(chat.id)]
 
     if not feeds:
@@ -773,7 +790,8 @@ async def remove_feed_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     index = int(payload.split()[0]) - 1
-    async with feeds_lock:
+    lock = await get_feeds_lock()
+    async with lock:
         chat_feeds = get_chat_feeds_unlocked(chat.id)
         if index < 0 or index >= len(chat_feeds):
             await message.reply_text("Số thứ tự feed không hợp lệ. Dùng /feeds để xem danh sách.")
@@ -805,7 +823,8 @@ async def send_feed_update(application: Application, chat_id: int, feed: dict[st
 
 async def update_feed_state(chat_id: int, feed_url: str, feed_title: str, entries: list[dict[str, str]], error: str = "") -> None:
     current_ids = dedupe_keep_order([entry_identity(entry) for entry in entries])
-    async with feeds_lock:
+    lock = await get_feeds_lock()
+    async with lock:
         chat_feeds = get_chat_feeds_unlocked(chat_id)
         feed = next((candidate for candidate in chat_feeds if candidate.get("url") == feed_url), None)
         if not feed:
@@ -856,7 +875,8 @@ async def check_single_feed(application: Application, client: httpx.AsyncClient,
 
 
 async def check_all_feeds(application: Application) -> None:
-    async with feeds_lock:
+    lock = await get_feeds_lock()
+    async with lock:
         snapshots: list[tuple[int, dict[str, Any]]] = []
         for chat_id_text, feeds in feeds_data.get("chats", {}).items():
             if not isinstance(feeds, list):
@@ -1033,7 +1053,8 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         await wttr_text_command(update, context, user_text)
         return
 
-    async with chat_locks[chat.id]:
+    lock = await get_chat_lock(chat.id)
+    async with lock:
         await context.bot.send_chat_action(chat_id=chat.id, action=ChatAction.TYPING)
         thinking_message = await message.reply_text("Đang hỏi LM Studio...")
         try:
